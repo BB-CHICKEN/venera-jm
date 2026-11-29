@@ -1,7 +1,7 @@
 class JM extends ComicSource {
     name = "禁漫天堂"
     key = "jm"
-    version = "1.9.3"
+    version = "1.9.4"
     minAppVersion = "1.16.0"
 
     static jmVersion = "2.0.16"
@@ -675,7 +675,7 @@ class JM extends ComicSource {
                     }
                     if (!this._reloginLock) {
                         this._reloginLock = true
-                        throw new Error("登录已过期")
+                        throw new Error("Login expired")
                     }
                     for (let i = 0; i < 60; i++) {
                         if (!this._reloginLock) break
@@ -705,7 +705,7 @@ class JM extends ComicSource {
         return this.convertData(data, `${time}${kJmSecret}`)
     }
 
-    async post(url, body, _isRetry = false) {
+    async post(url, body, _isRetry = false, _allowNonString = false) {
         let time = Math.floor(Date.now() / 1000)
         let kJmSecret = "185Hcomic3PAPP7R"
         let res = await Network.post(url, {
@@ -727,7 +727,7 @@ class JM extends ComicSource {
                     }
                     if (!this._reloginLock) {
                         this._reloginLock = true
-                        throw new Error("登录已过期")
+                        throw new Error("Login expired")
                     }
                     for (let i = 0; i < 60; i++) {
                         if (!this._reloginLock) break
@@ -747,6 +747,9 @@ class JM extends ComicSource {
         let json = JSON.parse(res.body)
         let data = json.data
         if (typeof data !== 'string') {
+            if (_allowNonString) {
+                return JSON.stringify(data)
+            }
             throw new Error('无效数据')
         }
         return this.convertData(data, `${time}${kJmSecret}`)
@@ -777,13 +780,14 @@ class JM extends ComicSource {
                 return
             }
             const daily_id = checkRecord.daily_id
-            const checkResultRes = await this.post(`${this.baseUrl}/daily_chk`, `user_id=${uid}&daily_id=${daily_id}`)
+            const checkResultRes = await this.post(`${this.baseUrl}/daily_chk`, `user_id=${uid}&daily_id=${daily_id}`, false, true)
             const checkResult = JSON.parse(checkResultRes)
-            if (!checkResult.msg) {
+            const msg = Array.isArray(checkResult) ? "签到成功" : (checkResult.msg || null)
+            if (!msg) {
                 UI.showMessage("签到失败：服务器返回异常")
                 return
             }
-            UI.showMessage(checkResult.msg)
+            UI.showMessage(msg)
             this.saveData("lastCheckInDate", today)
         } catch (e) {
             if (!isTask) UI.showMessage("签到失败: " + (e.message || "未知错误"))
@@ -1084,6 +1088,9 @@ class JM extends ComicSource {
                         }
                         return { folders: f, folderList: json.folder_list }
                     } catch (e) {
+                        if (e && e.message === "Login expired") {
+                            throw e
+                        }
                         console.log("加载收藏夹失败:", e)
                         return null
                     }

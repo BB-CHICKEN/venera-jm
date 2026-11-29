@@ -1,5 +1,17 @@
 # 更新说明
 
+### v1.9.4 (2026-11-29)
+
+**Bug 修复**
+- 修复签到成功被误判为失败：`daily_chk` 接口成功时返回的是数组，原逻辑读取 `checkResult.msg` 得到 `undefined` 导致误报「签到失败：服务器返回异常」；现兼容数组响应，成功时正确提示「签到成功」
+- 修复收藏夹加载吞错：`loadFolders` 捕获到 `Login expired` 时原逻辑仅打印日志并返回 `null`，导致登录过期无法被框架感知自动重登；现遇到 `Login expired` 直接重新抛出
+
+**稳定性**
+- 登录过期错误统一为 `Login expired`：`get`/`post` 中 401 分支由 `throw new Error("登录已过期")` 改为 `throw new Error("Login expired")`，与框架约定异常标识一致，确保宿主能正确识别并触发自动重登
+- `post` 增加 `_allowNonString` 参数：允许 `data` 非字符串（如数组）时直接返回 `JSON.stringify(data)`，避免有效数据被 `无效数据` 异常误拦截
+
+---
+
 ### v1.9.3 (2026-11-08)
 
 **性能优化**
