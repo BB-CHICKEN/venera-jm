@@ -171,16 +171,17 @@ class JM extends ComicSource {
     async _initBackground() {
         if (this._backgroundReady) return;
         try {
+            // 自动签到是独立轻量任务，不应被 _userActive 阻塞：
+            // 用户打开过任意漫画后该标志会永久为 true，否则签到将永远无法触发。
+            if (this.loadSetting("dailyCheckInTask")) {
+                this.dailyCheckIn(true).catch(() => {});
+            }
             if (this._userActive) return;
             if (this.loadSetting('refreshDomainsOnStart')) await this.refreshApiDomains(false);
             if (this._userActive) return;
             await this.refreshImgUrl(false);
             if (this._userActive) return;
             await this._autoLogin();
-            if (this.loadSetting("dailyCheckInTask")) {
-                if (this._userActive) return;
-                this.dailyCheckIn(true).catch(() => {});
-            }
             this._backgroundReady = true;
         } catch (e) {
             console.log("后台初始化失败:", e);
