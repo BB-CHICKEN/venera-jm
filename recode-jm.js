@@ -349,6 +349,53 @@ class JM extends ComicSource {
         return blocks.length ? blocks : ''
     }
 
+    // 判断宿主是否支持结构化评论块。
+    // 结构化评论块由 Venera-Next 引入（Comment.content 可为块数组）；
+    // venera-prime（venera）及旧版 Venera-Next 的 Comment.content 仅接受字符串，
+    // 传入块数组会触发类型不匹配导致评论页崩溃，因此仅在明确支持时返回 true。
+    // APP.supportsSourceTools 是 Venera-Next v1.21.0 起新增的新框架标志，
+    // venera-prime 中不存在该字段（返回 undefined）。
+    _supportsStructuredComments() {
+        return typeof APP !== 'undefined' && APP.supportsSourceTools === true
+    }
+
+    // 把结构化评论块序列化回 HTML markup 字符串，
+    // 供仅接受字符串评论内容的宿主（venera-prime / 旧版 Venera-Next）渲染。
+    _serializeCommentBlocks(blocks) {
+        if (typeof blocks === 'string') return blocks
+        if (!Array.isArray(blocks)) return ''
+        const escapeHtml = (s) => String(s ?? '')
+            .replace(/&/g, '&amp;')
+            .replace(/</g, '&lt;')
+            .replace(/>/g, '&gt;')
+            .replace(/"/g, '&quot;')
+        const out = []
+        for (const block of blocks) {
+            switch (block?.type) {
+                case 'text': {
+                    const text = escapeHtml(block.text)
+                    out.push(block.link ? `<a href="${escapeHtml(block.link)}">${text}</a>` : text)
+                    break
+                }
+                case 'image': {
+                    const alt = block.alt ? ` alt="${escapeHtml(block.alt)}"` : ''
+                    const img = `<img src="${escapeHtml(block.url)}"${alt}>`
+                    out.push(block.link ? `<a href="${escapeHtml(block.link)}">${img}</a>` : img)
+                    break
+                }
+                case 'break':
+                    out.push('<br>')
+                    break
+                case 'spoiler':
+                    out.push(this._serializeCommentBlocks(block.children))
+                    break
+                default:
+                    break
+            }
+        }
+        return out.join('')
+    }
+
     // 把移动端 /forum 返回的评论/回复对象转成框架 Comment
     _buildComment(e, replyCount) {
         const parsed = this._parseCommentContent(e.content)
@@ -356,6 +403,10 @@ class JM extends ComicSource {
         // 移动端 /forum 的 spoiler 字段：'2' 才是剧透，'1' 为普通评论（实机验证 + JMComic-Crawler-Python 一致）
         if (String(e.spoiler) === '2' && Array.isArray(parsed)) {
             content = [{ type: 'spoiler', children: parsed }]
+        }
+        // 宿主不支持结构化评论块时，回退为 HTML markup 字符串，避免评论页崩溃
+        if (!this._supportsStructuredComments()) {
+            content = this._serializeCommentBlocks(content)
         }
         return new Comment({
             id: e.CID?.toString(),
@@ -616,7 +667,7 @@ class JM extends ComicSource {
     }
 
     // ---------- 节点 Ping ----------
-    static apiTestTimeoutMs = 10000
+    static apiTestTimeoutMs = 5000
 
     async testApiNode(domain) {
         let testPath = "/promote?page=1"
@@ -1107,8 +1158,10 @@ class JM extends ComicSource {
     /**
      * 拉取服务端签到信息（/daily），以 record 为唯一可信源。
      * record 为嵌套数组（按周分组），每条 {date, signed, bonus}：
-     * signed 为 true 表示已签到、false 表示未签到、null 表示未来日期。
-     * 服务器“今天”即 record 中最后一个 signed 不为 null 的日期。
+     * signed 为 true 表示已签到、false 表示未签到、null 表示今天或未来日期。
+     * 不能以“最后一个 signed 不为 null 的日期”当作今天：当昨天已签到而今天尚未
+     * 签到时，会误判为“今天已签到”从而漏签。这里改用本地日期匹配 record 中
+     * 同“日”的记录，判断今天是否已签到。
      */
     async _fetchSignInfo() {
         const uid = this.loadData("uid")
@@ -1126,21 +1179,23 @@ class JM extends ComicSource {
             throw new Error(this.translate("Unable to get check-in ID"))
         }
         const record = Array.isArray(json.record) ? json.record : []
-        let todayRecord = null
         const signedDays = []
+        // 本地“日”（1-31），用于匹配 record 中的 date 字段
+        const todayDay = Number(this._todayString().slice(8, 10))
+        let todaySigned = null
         for (const week of record) {
             if (!Array.isArray(week)) continue
             for (const day of week) {
                 if (!day || typeof day !== 'object') continue
+                const dateNum = Number(day.date)
+                if (!Number.isFinite(dateNum)) continue
                 if (day.signed === true) signedDays.push(String(day.date))
-                if (day.signed !== null && day.signed !== undefined) {
-                    todayRecord = day
-                }
+                if (dateNum === todayDay) todaySigned = day.signed === true
             }
         }
         return {
             dailyId: json.daily_id,
-            checkedToday: todayRecord ? todayRecord.signed === true : false,
+            checkedToday: todaySigned === true,
             signedDays,
         }
     }
@@ -1154,6 +1209,12 @@ class JM extends ComicSource {
         if (!uid) {
             throw new Error(this.translate("Login expired"))
         }
+        // /daily_chk 对未登录（cookie 过期）用户静默返回空数组而不抛 401，
+        // 因此签到前先探测登录态，过期时提前抛出 Login expired 触发重登，
+        // 避免发出注定失败的签到请求。
+        if (!(await this._verifyLogin())) {
+            throw new Error("Login expired")
+        }
         const before = await this._fetchSignInfo()
         if (before.checkedToday) {
             return { message: this.translate("Checked in today"), checkedToday: true }
@@ -1161,6 +1222,8 @@ class JM extends ComicSource {
         // 新版 /daily_chk 固定返回 {"code":200,"data":[]}，无法据此判断成败，
         // 因此签到后重新拉取 /daily，以 record 中“今天”是否变为已签到为准。
         await this.post(`${this.baseUrl}/daily_chk`, `user_id=${uid}&daily_id=${before.dailyId}`, false, true)
+        // 等待服务端落库后再校验，同时避免连续高频请求压垮 JS 桥接
+        await new Promise(r => setTimeout(r, 500))
         const after = await this._fetchSignInfo()
         if (after.checkedToday) {
             return { message: this.translate("Check-in successful"), checkedToday: true }
@@ -1175,7 +1238,11 @@ class JM extends ComicSource {
             const { message } = await this._performCheckIn()
             if (!isTask) UI.showMessage(message)
         } catch (e) {
-            if (!isTask) UI.showMessage(this.translate("Check-in failed") + ": " + (e.message || ""))
+            if (!isTask) {
+                UI.showMessage(this.translate("Check-in failed") + ": " + (e.message || ""))
+            } else {
+                console.log("自动签到失败:", e.message || e)
+            }
         } finally {
             this.dailyCheckInInProgress = false
         }
@@ -1190,6 +1257,7 @@ class JM extends ComicSource {
         const today = this._todayString()
         const prefix = today.slice(0, 7)
         let checkedToday = false
+        let profile = null
         const days = []
         if (uid) {
             try {
@@ -1201,15 +1269,40 @@ class JM extends ComicSource {
             } catch (e) {
                 // 拉取失败时保持未签到展示，不阻塞工具页
             }
+            // JM 移动端没有独立的用户资料接口，头像/称号/等级/经验/积分只在登录时返回，
+            // 因此直接读取登录时缓存的 userProfile，不再请求 /useredit（该接口仅返回编辑表单字段）。
+            profile = this.loadData("userProfile") || null
         }
+        const username = profile && profile.username != null ? String(profile.username) : ""
+        const photo = profile && profile.photo != null ? String(profile.photo) : ""
+        // 移动端返回 level_name 作为称号，部分场景可能返回 title，兼容两种字段名
+        const levelName = profile ? (profile.level_name != null ? String(profile.level_name) : (profile.title != null ? String(profile.title) : "")) : ""
+        const level = profile && profile.level != null ? String(profile.level) : ""
+        const exp = profile && profile.exp != null ? String(profile.exp) : ""
+        const nextLevelExp = profile && profile.nextLevelExp != null ? String(profile.nextLevelExp) : ""
+        const expPercent = profile && profile.expPercent != null ? String(Math.round(Number(profile.expPercent))) : ""
+        const coin = profile && profile.coin != null ? String(profile.coin) : ""
+        const fields = [
+            { label: this.translate("User ID"), value: uid ? String(uid) : this.translate("None") },
+        ]
+        if (level) fields.push({ label: this.translate("Level"), value: `LV ${level}` })
+        if (exp) {
+            let expValue = exp
+            if (nextLevelExp) {
+                expValue = `${exp} → ${nextLevelExp}`
+                if (expPercent) expValue += ` (${expPercent}%)`
+            }
+            fields.push({ label: this.translate("Experience"), value: expValue })
+        }
+        if (coin) fields.push({ label: "JCoin", value: coin })
+        // 称号追加到昵称后面，不再作为独立字段展示
+        const displayName = [username, levelName].filter(Boolean).join(" · ")
         return {
             profile: {
-                name: uid ? String(uid) : this.translate("Not logged in"),
+                name: displayName || (uid ? String(uid) : this.translate("Not logged in")),
+                ...(photo ? { avatar: this.getAvatarUrl(photo) } : {}),
             },
-            fields: [
-                { label: this.translate("User ID"), value: uid ? String(uid) : this.translate("None") },
-                { label: this.translate("Today's check-in"), value: checkedToday ? this.translate("Checked in") : this.translate("Not checked in") },
-            ],
+            fields,
             calendar: {
                 today,
                 days,
@@ -1227,8 +1320,17 @@ class JM extends ComicSource {
      */
     async checkInToolAction(id) {
         if (id !== "checkIn") throw new Error(this.translate("Unknown action"))
-        const { message } = await this._performCheckIn()
-        return { message }
+        // 与自动签到任务共用同一把锁，避免并发触发重复签到请求
+        if (this.dailyCheckInInProgress) {
+            return { message: this.translate("Checked in today") }
+        }
+        this.dailyCheckInInProgress = true
+        try {
+            const { message } = await this._performCheckIn()
+            return { message }
+        } finally {
+            this.dailyCheckInInProgress = false
+        }
     }
 
     /**
@@ -1308,6 +1410,18 @@ class JM extends ComicSource {
             let json = JSON.parse(res);
             if (json.uid) {
                 this.saveData("uid", json.uid);
+                // 缓存用户资料字段，作为工具页实时拉取失败时的兜底（不缓存 s/jwttoken 等敏感字段）
+                this.saveData("userProfile", {
+                    username: json.username ?? null,
+                    photo: json.photo ?? null,
+                    level_name: json.level_name ?? null,
+                    title: json.title ?? null,
+                    level: json.level ?? null,
+                    exp: json.exp ?? null,
+                    nextLevelExp: json.nextLevelExp ?? null,
+                    expPercent: json.expPercent ?? null,
+                    coin: json.coin ?? null,
+                });
                 return "ok";
             }
             throw new Error("登录失败，未返回 uid");
@@ -1318,6 +1432,7 @@ class JM extends ComicSource {
                 Network.deleteCookies(`https://${domain}`)
             }
             this.saveData("uid", null);
+            this.saveData("userProfile", null);
         },
 
         registerWebsite: null
@@ -2110,13 +2225,12 @@ class JM extends ComicSource {
             'Not logged in': '未登录',
             'None': '无',
             'User ID': '用户ID',
-            "Today's check-in": '今日签到',
-            'Checked in': '已签到',
-            'Not checked in': '未签到',
+            'Level': '等级',
+            'Experience': '经验',
             'Check-in successful': '签到成功',
             'Check-in failed': '签到失败',
             'Login expired': '登录已过期',
-            'Unable to get check-in ID': '无法获取签到标识',
+            'Unable to get check-in ID': '无法取得签到标识',
             'Unknown action': '未知操作',
             'Route Speed Test': '线路测速',
             'Speed test results': '测速结果',
@@ -2156,9 +2270,8 @@ class JM extends ComicSource {
             'Not logged in': '未登入',
             'None': '無',
             'User ID': '用戶ID',
-            "Today's check-in": '今日簽到',
-            'Checked in': '已簽到',
-            'Not checked in': '未簽到',
+            'Level': '等級',
+            'Experience': '經驗',
             'Check-in successful': '簽到成功',
             'Check-in failed': '簽到失敗',
             'Login expired': '登入已過期',
