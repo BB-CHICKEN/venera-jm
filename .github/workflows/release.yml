@@ -2,10 +2,8 @@ name: 自动发布
 
 on:
   push:
-    branches:
-      - main
-    paths:
-      - 'index.json'
+    tags:
+      - 'v*'
   workflow_dispatch:
 
 permissions:
@@ -20,7 +18,16 @@ jobs:
       - name: 获取版本号
         id: version
         run: |
-          version=$(node -e "console.log(require('./index.json')[0].version)")
+          if [ "${{ github.event_name }}" = "push" ]; then
+            version="${GITHUB_REF_NAME#v}"
+            index_version=$(node -e "console.log(require('./index.json')[0].version)")
+            if [ "$version" != "$index_version" ]; then
+              echo "::error::tag 版本 v${version} 与 index.json 版本 ${index_version} 不一致，请先更新 index.json 再打 tag"
+              exit 1
+            fi
+          else
+            version=$(node -e "console.log(require('./index.json')[0].version)")
+          fi
           echo "version=$version" >> $GITHUB_OUTPUT
 
       - name: 生成 Release Body
@@ -33,7 +40,7 @@ jobs:
           fs.writeFileSync('release_body.md', body);
           "
 
-      - name: 发布 Release（推送即自动创建/更新对应版本）
+      - name: 发布 Release（tag 推送或手动触发）
         uses: softprops/action-gh-release@v2
         with:
           tag_name: v${{ steps.version.outputs.version }}
