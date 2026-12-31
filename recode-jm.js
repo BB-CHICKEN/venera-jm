@@ -1,7 +1,7 @@
 class JM extends ComicSource {
     name = "禁漫天堂"
     key = "jm"
-    version = "1.9.5"
+    version = "1.9.6"
     minAppVersion = "1.16.0"
 
     static jmVersion = "2.0.16"
@@ -448,7 +448,7 @@ class JM extends ComicSource {
     }
 
     // ---------- 登录保活检查 ----------
-    // 发一个需登录的请求探测登录状态并续期；已过期时抛 Login expired 由框架自动重登，
+    // 发一个需登录的请求探测登录状态并续期；已过期时用保存的账号密码主动重登，
     // 把重登耗时提前到「打开软件 / 更新域名」时机，避免打开漫画时才被动重登卡顿。
     async _keepLoginAlive() {
         const valid = await this._verifyLogin();
@@ -456,8 +456,10 @@ class JM extends ComicSource {
             console.log("登录状态有效");
             return;
         }
-        console.log("登录已过期，触发重新登录");
-        throw new Error("Login expired");
+        console.log("登录已过期，尝试自动重新登录");
+        if (!(await this._reloginFromSavedAccount())) {
+            throw new Error("Login expired");
+        }
     }
 
     async _verifyLogin() {
@@ -473,6 +475,29 @@ class JM extends ComicSource {
         } catch (e) {
             console.log("登录验证网络错误:", e);
             return true;
+        }
+    }
+
+    // 判断异常是否为「登录失效」：覆盖 Login expired 及其中文翻译，兼容 get/post 与签到抛出的各种文案
+    _isLoginExpiredError(e) {
+        const msg = e && e.message != null ? String(e.message) : String(e);
+        return msg.includes("Login expired") || msg.includes("登录已过期") || msg.includes("登入已過期");
+    }
+
+    // 用已保存的账号密码重新登录；成功返回 true，失败返回 false（不抛出，避免破坏调用方流程）
+    async _reloginFromSavedAccount() {
+        const account = this.loadData("account");
+        if (!Array.isArray(account) || account.length < 2 || !account[0] || !account[1]) {
+            console.log("自动重登失败：未找到已保存的账号");
+            return false;
+        }
+        try {
+            await this.account.login(account[0], account[1]);
+            console.log("自动重新登录成功");
+            return true;
+        } catch (e) {
+            console.log("自动重新登录失败:", e.message || e);
+            return false;
         }
     }
 
@@ -1235,7 +1260,17 @@ class JM extends ComicSource {
         if (this.dailyCheckInInProgress) return
         this.dailyCheckInInProgress = true
         try {
-            const { message } = await this._performCheckIn()
+            let message
+            try {
+                ({ message } = await this._performCheckIn())
+            } catch (e) {
+                // 登录失效时用保存的账号重登后重试一次，避免自动签到因登录过期而永久漏签
+                if (this._isLoginExpiredError(e) && await this._reloginFromSavedAccount()) {
+                    ({ message } = await this._performCheckIn())
+                } else {
+                    throw e
+                }
+            }
             if (!isTask) UI.showMessage(message)
         } catch (e) {
             if (!isTask) {
